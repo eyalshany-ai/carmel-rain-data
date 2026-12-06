@@ -1,0 +1,76 @@
+# משיכת גשם מתחנות השירות המטאורולוגי כל 10 דקות, ושמירה ב־rain.json
+# הטוקן נשמר כסוד במאגר: Settings → Secrets and variables → Actions → IMS_TOKEN
+name: rain
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rain
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch IMS rain
+        env:
+          IMS_TOKEN: ${{ secrets.IMS_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, datetime as dt
+          TOKEN = os.environ['IMS_TOKEN'].strip()
+          # מזהה תחנה: (שם, ערוץ הגשם)
+          STATIONS = {'263': ('Galed', 1), '67': ('En Hashofet', 1), '45': ('Zikhron Yaaqov', 1),
+                      '44': ('En Karmel', 1), '42': ('Haifa University', 1), '43': ('Haifa Technion', 20)}
+          def get(url):
+              req = urllib.request.Request(url, headers={'Authorization': 'ApiToken ' + TOKEN, 'User-Agent': 'carmel-rain-data'})
+              with urllib.request.urlopen(req, timeout=40) as r:
+                  b = r.read()
+                  return json.loads(b) if b else {}
+          il = dt.timezone(dt.timedelta(hours=2))
+          now = dt.datetime.now(il)
+          frm = (now - dt.timedelta(days=2)).strftime('%Y/%m/%d')
+          to = (now + dt.timedelta(days=1)).strftime('%Y/%m/%d')
+          out = {'source': 'IMS - Israel Meteorological Service, raw data',
+                 'checkedUtc': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                 'stations': {}}
+          errors = []
+          for sid, (name, ch) in STATIONS.items():
+              try:
+                  d = get(f'https://api.ims.gov.il/v1/envista/stations/{sid}/data/{ch}?from={frm}&to={to}')
+                  ser = []
+                  for row in d.get('data', []):
+                      for c in row.get('channels', []):
+                          if c.get('valid', True) and str(c.get('name', '')).startswith('Rain'):
+                              ser.append([row.get('datetime'), c.get('value')])
+                  out['stations'][sid] = {'name': name, 'series': ser[-300:]}
+              except Exception as e:
+                  errors.append(f'{sid}: {e}')
+          if errors:
+              out['errors'] = errors
+              print('errors:', errors)
+          if not out['stations']:
+              raise SystemExit('no station data')
+          with open('rain.json', 'w', encoding='utf-8') as f:
+              json.dump(out, f, ensure_ascii=False, separators=(',', ':'))
+          print('ok:', {k: len(v['series']) for k, v in out['stations'].items()})
+          PY
+
+      - name: Commit
+        run: |
+          git config user.name 'rain-bot'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add rain.json
+          git diff --cached --quiet && exit 0
+          git commit -q -m 'rain update'
+          for i in 1 2 3; do git pull -q --rebase && git push -q && exit 0; sleep 5; done
+          exit 1
